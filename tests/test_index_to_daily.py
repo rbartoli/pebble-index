@@ -13,6 +13,18 @@ import index_to_daily as m  # noqa: E402
 CAPTURE = "---\ncreated: 2026-09-03T10:59\ntags: [index]\n---\n\nBuy milk.\n"
 
 
+def setUpModule():
+    """Plugin notes go to the local day, so fix the time zone."""
+    unittest.addModuleCleanup(time.tzset)  # runs last, once TZ is restored
+    unittest.enterModuleContext(mock.patch.dict(os.environ, {"TZ": "Europe/London"}))
+    time.tzset()
+
+
+def plugin(body, created="2026-12-02T07:27:57.426Z", extra=""):
+    """A note as the plugin's newNoteContent writes it; `body` is what follows the frontmatter."""
+    return f'---\ncreated: "{created}"\nmodified: "{created}"\n{extra}---\n\n{body}'
+
+
 class Helpers(unittest.TestCase):
     def test_split_frontmatter(self):
         fm, body = m.split_frontmatter(CAPTURE)
@@ -29,6 +41,36 @@ class Helpers(unittest.TestCase):
         self.assertEqual(m.appended("a", "b"), "a\n\nb\n")
         self.assertEqual(m.appended("a\n\n\n", "b"), "a\n\nb\n")
         self.assertEqual(m.appended(None, "b"), m.DAILY_STUB + "\nb\n")
+
+    def test_plugin_note_text(self):
+        location = 'location: "geo:51.5,-0.12"\nlocation_label: "A \\"quoted\\" \\\\ place"\n'
+        for text, expected in [
+            (plugin("# Buy milk.\n\n#index\n"), "Buy milk."),
+            (plugin("# One\n\ntwo\n\n  - three #index\n", extra=location), "One\n\ntwo\n\n  - three"),
+            (plugin("# One\n\ntwo #index\n", extra='location: "geo:1e-7,0"\n'), "One\n\ntwo"),
+            # "#" and "#index" that were said stay
+            (plugin("# # The project is #index\n\n#index\n"), "# The project is #index"),
+            (plugin("# Said tags\n\n#index and #index #index\n"), "Said tags\n\n#index and #index"),
+        ]:
+            with self.subTest(expected=expected):
+                self.assertEqual(m.plugin_note(text), ("2026-12-02", expected))
+
+    def test_plugin_note_rejects_everything_else(self):
+        good = plugin("# Buy milk.\n\n#index\n")
+        for text in [
+            plugin("# Buy milk.\n"),  # the plugin's default: no tag
+            plugin("# Buy milk.\n\n#indexing\n"),
+            plugin("# Buy milk.\n\nand eggs#index\n"),
+            plugin("# Buy milk.\n\n#index\n\nwritten later\n"),
+            plugin("Buy milk.\n\n#index\n"),
+            good.replace("modified: \"2026", "modified: \"2027"),  # edited since
+            good.replace("---\n\n#", "aliases: []\n---\n\n#"),
+            good.replace('"', ""),
+            "# Buy milk.\n\n#index\n",
+            CAPTURE,
+        ]:
+            with self.subTest(text=text):
+                self.assertIsNone(m.plugin_note(text))
 
 
 class Process(unittest.TestCase):
@@ -78,6 +120,33 @@ class Process(unittest.TestCase):
         self.capture("2026-09-03 1201.md", age=10)
         self.assertEqual(m.process(self.vault, self.state), 0)
         self.assertEqual(len(list((self.vault / "Voice notes").iterdir())), 3)
+
+    def test_plugin_note_append_and_trash(self):
+        self.capture("any name.md", plugin("# Buy milk.\n\n#index\n"))
+        d = self.daily("2026-12-02", "first\n")
+        self.assertEqual(m.process(self.vault, self.state), 1)
+        self.assertEqual(d.read_text(), "first\n\nBuy milk.\n")
+        self.assertEqual(list((self.vault / "Voice notes").iterdir()), [])
+        self.assertTrue((self.vault / ".trash" / "any name.md").exists())
+
+    def test_plugin_note_with_old_style_filename(self):
+        self.capture("2026-12-02 0727.md", plugin("# Buy milk.\n\n#index\n"))
+        m.process(self.vault, self.state)
+        self.assertEqual((self.vault / "Daily notes" / "2026-12-02.md").read_text(), m.DAILY_STUB + "\nBuy milk.\n")
+
+    def test_plugin_note_goes_to_the_local_day(self):
+        self.capture("summer.md", plugin("# Summer\n\n#index\n", "2026-07-14T23:30:00.000Z"))
+        self.capture("winter.md", plugin("# Winter\n\n#index\n", "2026-12-01T23:30:00.000Z"))
+        m.process(self.vault, self.state)
+        self.assertEqual(
+            sorted(p.name for p in (self.vault / "Daily notes").iterdir()), ["2026-07-15.md", "2026-12-01.md"]
+        )
+
+    def test_unreadable_note_does_not_stop_the_run(self):
+        (self.vault / "Voice notes" / "a.md").write_bytes(b"caf\xe9")
+        self.capture("b.md", plugin("# Buy milk.\n\n#index\n"))
+        self.assertEqual(m.process(self.vault, self.state), 1)
+        self.assertTrue((self.vault / "Voice notes" / "a.md").exists())
 
     def test_waits_while_daily_is_being_edited(self):
         self.capture("2026-09-03 1059.md")

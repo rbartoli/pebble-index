@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Append Pebble Index 01 ring captures to the matching Obsidian daily note.
 
-The Pebble app's Obsidian integration writes one file per capture into
-`Voice notes/YYYY-MM-DD HHmm.md` with `created:` and `tags: [index]` frontmatter.
-It has no "append to today's daily note" mode, so this script (run every minute
-by a systemd user timer on the M720q, where the vault is Resilio-synced) does it:
+The Pebble app writes one file per capture into `Voice notes/`, in one of two formats:
+
+  - its Obsidian plugin: any filename, `created:` and `modified:` in UTC, the
+    transcript's first line as a `# ` heading and `#index` at the very end
+  - its older built-in integration: `YYYY-MM-DD HHmm.md` with `created:` in local
+    time and `tags: [index]` frontmatter
+
+Neither appends to `Daily notes/YYYY-MM-DD.md`, so this script (run every minute
+by a systemd user timer, on a computer the vault is synced to) does it:
 
   1. pick up settled capture files tagged `index`
-  2. append the transcript as a plain paragraph to `Daily notes/<created date>.md`
+  2. append the transcript as plain text to `Daily notes/<created date>.md`
      (creating the note with the Templater stub frontmatter if it does not exist)
   3. move the capture into the vault's `.trash/` (Obsidian local trash, recoverable)
 
@@ -22,12 +27,20 @@ import os
 import re
 import sys
 import time
-from datetime import date
+from datetime import datetime
 from pathlib import Path
 
 CAPTURE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) \d{4}( \(\d+\))?\.md$")
 CREATED_RE = re.compile(r"^created:\s*(\d{4}-\d{2}-\d{2})", re.M)
 TAGS_RE = re.compile(r"^tags:\s*\[\s*index\b", re.M)
+# The whole note as the plugin writes it (newNoteContent in coredevices/pebble-apps,
+# obsidian/src/plugin/index.js). Strict on purpose: whatever matches is moved to .trash.
+PLUGIN_RE = re.compile(
+    r'---\ncreated: "(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)"\nmodified: "\1"\n'
+    r'(?:location: "geo:[^"\n]+"\n(?:location_label: "[^\n]+"\n)?)?'
+    r"---\n\n# ([^\n]+)\n\n(?:(.+) )?#index\n*\Z",
+    re.S,
+)
 DAILY_STUB = "---\nprocessed: false\nprocessed_date: \n---\n"
 
 SETTLE_SECONDS = 90  # capture file must be this old (Resilio may still be writing)
@@ -59,15 +72,25 @@ def capture_date(name: str, frontmatter: str) -> str:
     return CAPTURE_RE.match(name).group(1)
 
 
+def plugin_note(text: str) -> tuple[str, str] | None:
+    """Return (local date, transcript) of a note written by the plugin, else None."""
+    m = PLUGIN_RE.match(text)
+    if not m:
+        return None
+    created, first, rest = m.groups()
+    day = datetime.fromisoformat(created).astimezone().date().isoformat()
+    return day, f"{first}\n\n{rest}" if rest else first
+
+
 def is_capture(path: Path) -> bool:
-    if not CAPTURE_RE.match(path.name):
-        return False
     try:
-        head = path.read_text(encoding="utf-8")[:400]
-    except OSError:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
         return False
-    fm, _ = split_frontmatter(head)
-    return bool(TAGS_RE.search(fm))
+    if plugin_note(text):
+        return True
+    fm, _ = split_frontmatter(text[:400])
+    return bool(CAPTURE_RE.match(path.name) and TAGS_RE.search(fm))
 
 
 def atomic_write(path: Path, text: str) -> None:
@@ -125,9 +148,12 @@ def process(vault: Path, state: State, *, dry_run: bool = False, now: float | No
             continue
 
         text = path.read_text(encoding="utf-8")
-        fm, body = split_frontmatter(text)
-        day = capture_date(path.name, fm)
-        paragraph = body.strip()
+        if note := plugin_note(text):
+            day, paragraph = note
+        else:
+            fm, body = split_frontmatter(text)
+            day = capture_date(path.name, fm)
+            paragraph = body.strip()
         key = f"{path.name}@{day}"
         daily = daily_dir / f"{day}.md"
 

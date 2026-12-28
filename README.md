@@ -23,13 +23,20 @@ python3 -m unittest discover -s tests -v
   <img src="docs/pipeline-light.png" alt="What you say on the ring lands in your Obsidian daily note">
 </picture>
 
-The Pebble app's Obsidian integration writes one file per recording into
-`Voice notes/YYYY-MM-DD HHmm.md` (frontmatter `created:` and `tags: [index]`). It can't append
-to today's daily note, so this script does, on any computer that has your vault. Each run:
+The Pebble app writes one file per recording into `Voice notes/`. It can't append to that day's
+daily note, so this script does, on any computer that has your vault. It reads both of the app's
+formats:
+
+- **Obsidian plugin:** any filename, `created:` and `modified:` in UTC, the first line of the
+  transcript as a heading and `#index` at the very end
+- **Built-in Obsidian integration** (older): `YYYY-MM-DD HHmm.md` with `created:` and
+  `tags: [index]` in the frontmatter
+
+Each run:
 
 1. picks up capture files tagged `index` that are at least 90 s old, so sync has finished writing them
-2. appends the transcript as a plain paragraph to `Daily notes/<created date>.md`, creating the
-   note if it doesn't exist
+2. appends the transcript as plain text to `Daily notes/<created date>.md`, creating the note if
+   it doesn't exist. The plugin's UTC time becomes a date in the computer's time zone
 3. moves the capture into the vault's `.trash/` (Obsidian's local trash, so it's recoverable)
 
 It skips a daily note edited in the last 60 s (you may be typing in it on another device),
@@ -44,6 +51,18 @@ those in the script first.
 VAULT=~/Obsidian python3 index_to_daily.py --dry-run   # show what it would do, change nothing
 VAULT=~/Obsidian python3 index_to_daily.py             # VAULT (or --vault) is required
 ```
+
+### Plugin settings
+
+In the settings of the app's Obsidian/Markdown Notes plugin, choose your vault as the folder, then
+under **Incoming notes**:
+
+- select **Create a new Markdown note each time**
+- **Folder for new notes:** `Voice notes`
+- **Optional tag (without #):** `index`. It's empty by default, and the script leaves notes
+  without it alone
+
+**Filename format** can be anything.
 
 ### Run it every minute
 
