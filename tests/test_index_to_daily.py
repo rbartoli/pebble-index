@@ -232,7 +232,7 @@ class Restore(VaultCase):
         self.assertFalse(self.path.exists())
 
 
-class Webhook(VaultCase):
+class WebhookCase(VaultCase):
     NOTE = plugin("# Buy milk.\n\n#index\n", "2026-12-30T10:28:32.510Z")
 
     def setUp(self):
@@ -249,6 +249,8 @@ class Webhook(VaultCase):
     def waiting(self):
         return len(Deliveries(self.state).waiting())
 
+
+class Webhook(WebhookCase):
     def test_both_routes_make_one_recording_and_no_alert(self):
         for first in ("file", "webhook"):
             with self.subTest(first=first):
@@ -304,6 +306,23 @@ class Webhook(VaultCase):
         self.run_at()
         self.assertEqual(self.ring(), "\n**08:00** Good morning.\n")
 
+    def test_question_answered_in_the_app_is_kept(self):
+        """30/12/2026: three recordings, and the app answered the first itself, so it saved no note."""
+        self.deliver("d1", "How tall is Ben Nevis?", recorded="2026-12-30T09:10", received="2026-12-30T09:11")
+        self.deliver("d2", "Buy milk.")
+        self.capture("a.md", self.NOTE)
+        self.deliver("d3", "Call Anna.", recorded="2026-12-30T10:35", received="2026-12-30T10:35")
+        self.capture("b.md", plugin("# Call Anna.\n\n#index\n", "2026-12-30T10:35:20.000Z"))
+        for _ in range(2):
+            self.run_at("2026-12-30T10:50")
+        self.assertEqual(
+            sorted(self.ring().strip().split("\n\n")),
+            ["**09:10** How tall is Ben Nevis?", "**10:28** Buy milk.", "**10:35** Call Anna."],
+        )
+        self.assertEqual((len(self.sent), self.waiting()), (1, 0))
+        self.assertIn("30/12/2026 09:10: How tall is Ben Nevis?", self.sent[0])
+        self.assertNotIn("Buy milk.", self.sent[0])
+
     def test_alert_is_retried_until_it_is_sent(self):
         self.telegram_up = False
         self.deliver("d1", "Buy milk.")
@@ -326,6 +345,66 @@ class Webhook(VaultCase):
         self.run_at()
         self.assertFalse(self.deliver("d1", "Buy milk."))
         self.assertEqual(self.waiting(), 0)
+
+
+class LateArrival(WebhookCase):
+    """The app wrote the note at 10:28, long after the recording was made."""
+
+    def late(self, recorded, file_first=False):
+        if file_first:
+            self.capture("a.md", self.NOTE)
+            self.run_at("2026-12-30T10:31")
+        self.deliver("d1", "Buy milk.", recorded=recorded, received="2026-12-30T10:28")
+        if not file_first:
+            self.capture("a.md", self.NOTE)
+        for _ in range(2):
+            self.run_at("2026-12-30T11:00")
+        self.assertEqual((self.sent, self.waiting(), self.trash()), ([], 0, ["a.md"]))
+
+    def test_shows_when_it_was_made(self):
+        self.late("2026-12-30T08:00")
+        self.assertEqual(self.ring(), "\n**08:00** Buy milk.\n")
+
+    def test_goes_to_the_day_it_was_made(self):
+        self.late("2026-12-29T23:50")
+        self.assertEqual(self.ring("2026-12-29"), "\n**23:50** Buy milk.\n")
+        self.assertFalse(self.ring_path("2026-12-30").exists())
+
+    def test_time_is_corrected_when_the_webhook_comes_second(self):
+        self.late("2026-12-30T08:00", file_first=True)
+        self.assertEqual(self.ring(), "\n**08:00** Buy milk.\n")
+
+    def test_never_moves_to_another_day_once_listed(self):
+        self.late("2026-12-29T23:50", file_first=True)
+        self.assertEqual(self.ring(), "\n**10:28** Buy milk.\n")
+        self.assertFalse(self.ring_path("2026-12-29").exists())
+
+    def test_a_ring_with_a_wrong_clock_is_not_believed(self):
+        for file_first in (False, True):
+            with self.subTest(file_first=file_first):
+                self.setUp()
+                self.late("1970-01-02T00:00", file_first)
+                self.assertEqual(self.ring(), "\n**10:28** Buy milk.\n")
+
+    def test_stopping_half_way_does_not_repeat_it(self):
+        self.deliver("d1", "Buy milk.", recorded="2026-12-24T08:00", received="2026-12-30T10:28")
+        self.capture("a.md", self.NOTE)
+        with mock.patch.object(m, "write_day", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.run_at()
+        self.run_at("2026-12-30T11:00")
+        self.assertEqual(self.ring("2026-12-24"), "\n**08:00** Buy milk.\n")
+        self.assertFalse(self.ring_path("2026-12-30").exists())
+        self.assertEqual((self.sent, self.waiting()), ([], 0))
+
+    def test_one_delivery_dates_one_file(self):
+        self.telegram_up = False  # keeps d1 waiting after its text was used
+        self.deliver("d1", "Buy milk.", recorded="2026-12-30T08:00", received="2026-12-30T10:20")
+        self.run_at("2026-12-30T10:31")
+        self.capture("a.md", self.NOTE)
+        self.run_at("2026-12-30T10:32")
+        self.capture("b.md", self.NOTE.replace("10:28", "10:29"))
+        self.run_at("2026-12-30T10:33")
+        self.assertEqual(self.ring(), "\n**08:00** Buy milk.\n\n**10:29** Buy milk.\n")
 
 
 class Telegram(unittest.TestCase):

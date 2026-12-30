@@ -139,21 +139,40 @@ def is_pair(created: float, text: str, delivery: dict) -> bool:
     return earliest <= created <= latest and same_text(text, delivery["text"])
 
 
-def add_capture(days: Days, name: str, created: float, text: str) -> tuple[str, str]:
+def made_at(created: float, delivery: dict) -> float:
+    """When a recording with both a capture file and a webhook delivery was made.
+
+    `created` is when the app wrote the file, which can be hours later. The webhook has the ring's
+    own time, unless its clock was wrong.
+    """
+    recorded = delivery["recorded"]
+    return recorded if created - recorded < KEEP_DAYS * 86400 else created
+
+
+def add_capture(
+    days: Days, waiting: list[tuple[str, dict]], name: str, created: float, text: str
+) -> tuple[str, str]:
     """Add a capture file's recording, unless it's there already. Return (day, what was done)."""
     key = f"{name}@{created}@{hashlib.sha256(text.encode()).hexdigest()[:16]}"
-    # A recording taken from the webhook is listed under the day it was made, which can be earlier.
+    used = set()
+    # A recording the webhook knows is listed under the day it was made, which can be earlier.
     for day in days.since(day_of(created - KEEP_DAYS * 86400)):
         entries = days.load(day)
         for entry in entries:
+            used.add(entry.get("delivery", {}).get("key"))
             if entry.get("capture") == key:
                 return day, "already added"
             if not entry.get("capture") and is_pair(created, text, entry["delivery"]):
                 entry["capture"] = key
                 days.save(day, entries)
                 return day, "already added from the webhook"
-    day = day_of(created)
-    days.save(day, [*days.load(day), {"time": created, "text": text, "capture": key}])
+    entry = {"time": created, "text": text, "capture": key}
+    for delivery_key, delivery in waiting:
+        if delivery_key not in used and is_pair(created, text, delivery):
+            entry |= {"time": made_at(created, delivery), "delivery": {"key": delivery_key}}
+            break
+    day = day_of(entry["time"])
+    days.save(day, [*days.load(day), entry])
     return day, "added"
 
 
@@ -164,10 +183,14 @@ def settle_delivery(days: Days, key: str, delivery: dict, now: float) -> tuple[s
     """
     for day in days.since(day_of(delivery["recorded"] - CLOCK_SLACK)):
         entries = days.load(day)
-        if any(entry.get("delivery", {}).get("key") == key for entry in entries):
-            return day, "already settled"
+        for entry in entries:
+            if entry.get("delivery", {}).get("key") == key:
+                return day, "matches its file" if entry.get("capture") else "already settled"
         for entry in entries:
             if "delivery" not in entry and is_pair(entry["time"], entry["text"], delivery):
+                made = made_at(entry["time"], delivery)
+                if day_of(made) == day:  # whoever read this day's list must not miss a move
+                    entry["time"] = made
                 entry["delivery"] = {"key": key}
                 days.save(day, entries)
                 return day, "matches its file"
@@ -189,6 +212,10 @@ def render(entries: list[dict]) -> str:
     return RING_HEADER + "".join(parts)
 
 
+def without_times(text: str) -> str:
+    return re.sub(r"^\*\*\d\d:\d\d\*\* ", "", text, flags=re.M)
+
+
 def write_day(vault: Path, day: str, entries: list[dict]) -> None:
     """Make the day's file match its list. A version something else wrote goes to .trash."""
     path = vault / "Voice notes" / "Ring" / f"Ring {day}.md"
@@ -196,7 +223,9 @@ def write_day(vault: Path, day: str, entries: list[dict]) -> None:
     current = path.read_bytes().decode("utf-8", "replace") if path.exists() else ""
     if current == wanted:
         return
-    if current.strip() and current not in {render(entries[:n]) for n in range(len(entries))}:
+    # Its own earlier version has fewer recordings, or a time the webhook has corrected since.
+    own = {without_times(render(entries[:n])) for n in range(len(entries) + 1)}
+    if current.strip() and without_times(current) not in own:
         log(f"restore {path.name}: something else changed it, that version is in .trash")
         move_to_trash(vault, path)
     path.parent.mkdir(exist_ok=True)
@@ -257,6 +286,7 @@ def process(vault: Path, state: Path, *, dry_run: bool = False, now: float | Non
     """Do one run. Return the number of capture files handled."""
     now = time.time() if now is None else now
     days, deliveries = Days(state), Deliveries(state)
+    waiting = deliveries.waiting()
     captures: list[Path] = []
     settled: list[str] = []
     changed: set[str] = set()
@@ -273,7 +303,7 @@ def process(vault: Path, state: Path, *, dry_run: bool = False, now: float | Non
         if dry_run:
             log(f"would add {path.name} to {day_of(created)}: {text[:60]!r}")
         elif text:
-            day, done = add_capture(days, path.name, created, text)
+            day, done = add_capture(days, waiting, path.name, created, text)
             changed.add(day)
             log(f"{day} {path.name}: {done}")
         else:
@@ -282,7 +312,7 @@ def process(vault: Path, state: Path, *, dry_run: bool = False, now: float | Non
     if dry_run:
         return len(captures)
 
-    for key, delivery in deliveries.waiting():
+    for key, delivery in waiting:
         if result := settle_delivery(days, key, delivery, now):
             day, done = result
             changed.add(day)

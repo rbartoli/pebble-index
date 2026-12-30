@@ -36,7 +36,8 @@ Each run:
 
 1. picks up capture files tagged `index` that are at least 90 s old, so sync has finished writing them
 2. adds each transcript, with its time, to that day's file. The plugin's UTC time becomes a time in
-   the computer's time zone
+   the computer's time zone. It's when the app wrote the note; with the [webhook](#dont-lose-a-recording-when-sync-fails)
+   on, you get the time you spoke instead
 3. moves the capture into the vault's `.trash/` (Obsidian's local trash, so it's recoverable)
 
 **It never writes to the daily note.** You type in that on your phone, and when two devices change
@@ -84,6 +85,10 @@ two. If a recording came through the webhook and its note is still missing 10 mi
 script adds the text itself and sends you a Telegram message. A note that turns up afterwards isn't
 added twice.
 
+The webhook also knows when you spoke. A recording that reaches the phone hours late is listed under
+that time and day, not under its arrival. If its note was already listed before the webhook came, the
+time is corrected but the day stays.
+
 1. In the Pebble app, Index 01 Settings → Webhook → **Hold & talk**: the same URL, header and
    **Transcription** setting as [below](#install). The gesture keeps saving notes as before.
 2. Create a Telegram bot with [@BotFather](https://t.me/BotFather), send it any message, and put its
@@ -98,8 +103,8 @@ Two limits:
 
 - A recording that never leaves the ring, or that the app fails to transcribe, reaches neither
   route. Only the recordings list in the app shows it.
-- A reminder, a question, or a note the app's agent reworded has no note with the same words, so its
-  text is added and you get an alert.
+- A reminder, a question the app answers itself, or a note its agent reworded has no note with the
+  same words, so what you said is added and you get an alert. The app's answer stays in the app.
 
 ### Run it every minute
 
