@@ -45,8 +45,23 @@ the same file before they sync, one version replaces the other. An earlier versi
 appended to the note, and one day its copy replaced text typed on a phone.
 
 The list behind each day's file is kept outside the vault, in `~/.local/state/pebble-index/days/`.
-If anything empties, edits or deletes the file in the first week, the next run writes it again and
+If anything empties, edits or deletes the file in the first 60 days, the next run writes it again and
 moves an edited version to `.trash/`. So don't correct a recording there; write in the daily note.
+
+### Keep the recordings in the daily note itself
+
+The day's file can be a holding place. When something copies recordings into the daily note, it adds
+their number to the note's frontmatter in the same save:
+
+```yaml
+ring_recordings: 3
+```
+
+The next run takes the day's first three recordings out of its file, and moves an empty file to
+`.trash/`. A recording that arrives later goes into a new file for that day, whose first line says
+which number it starts from. If sync brings back a version of the note without the count, the
+recordings come back too, for 60 days. I do the copying with a Claude Code command; this script
+only reads the note.
 
 ### Show the recordings in the daily note
 

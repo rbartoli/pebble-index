@@ -12,6 +12,8 @@ This script (run every minute by a systemd user timer, on a computer the vault i
 synced to) gathers each day's recordings in `Voice notes/Ring/Ring YYYY-MM-DD.md`,
 which the daily note embeds. It never writes to the daily note: you edit that on other
 devices, and when two devices change one file, sync keeps one version and drops the other.
+Once something has copied recordings into the note and counted them in its frontmatter
+(`ring_recordings: 3`), they leave the day's file, and an empty one goes to the trash.
 
   1. pick up settled capture files tagged `index`
   2. add each transcript to the day's list, kept outside the vault (see ring_state.py)
@@ -49,12 +51,14 @@ PLUGIN_RE = re.compile(
     r"---\n\n# ([^\n]+)\n\n(?:(.+) )?#index\n*\Z",
     re.S,
 )
-RING_HEADER = "%%Written by pebble-index. Anything changed here is moved to .trash.%%\n"
+RING_HEADER = "%%Written by pebble-index, from recording {}. Anything changed here is moved to .trash.%%\n"
+IN_NOTE_RE = re.compile(r"^ring_recordings:\s*(\d+)\s*$", re.M)
 
 SETTLE_SECONDS = 90  # capture file must be this old (sync may still be writing it)
 GRACE_SECONDS = 600  # how long a capture file may trail its webhook delivery
 CLOCK_SLACK = 300  # how far the phone's clock may be off
-KEEP_DAYS = 7  # how long a day's file is put back after something changes it
+LATE_DAYS = 7  # how late a recording can arrive and still be matched with its webhook copy
+KEEP_DAYS = 60  # how long a day's file is put back after something changes it
 
 
 def log(msg: str) -> None:
@@ -146,7 +150,7 @@ def made_at(created: float, delivery: dict) -> float:
     own time, unless its clock was wrong.
     """
     recorded = delivery["recorded"]
-    return recorded if created - recorded < KEEP_DAYS * 86400 else created
+    return recorded if created - recorded < LATE_DAYS * 86400 else created
 
 
 def add_capture(
@@ -156,7 +160,7 @@ def add_capture(
     key = f"{name}@{created}@{hashlib.sha256(text.encode()).hexdigest()[:16]}"
     used = set()
     # A recording the webhook knows is listed under the day it was made, which can be earlier.
-    for day in days.since(day_of(created - KEEP_DAYS * 86400)):
+    for day in days.since(day_of(created - LATE_DAYS * 86400)):
         entries = days.load(day)
         for entry in entries:
             used.add(entry.get("delivery", {}).get("key"))
@@ -207,27 +211,45 @@ def settle_delivery(days: Days, key: str, delivery: dict, now: float) -> tuple[s
     return day, "no file arrived, added its text"
 
 
-def render(entries: list[dict]) -> str:
-    parts = [f"\n**{datetime.fromtimestamp(e['time']):%H:%M}** {e['text']}\n" for e in entries]
-    return RING_HEADER + "".join(parts)
+def render(entries: list[dict], start: int = 0) -> str:
+    """The day's file, without the first `start` recordings."""
+    parts = [f"\n**{datetime.fromtimestamp(e['time']):%H:%M}** {e['text']}\n" for e in entries[start:]]
+    return RING_HEADER.format(start + 1) + "".join(parts)
 
 
-def without_times(text: str) -> str:
-    return re.sub(r"^\*\*\d\d:\d\d\*\* ", "", text, flags=re.M)
+def words_only(text: str) -> str:
+    """A day's file without its header and times."""
+    return re.sub(r"^\*\*\d\d:\d\d\*\* ", "", re.sub(r"\A%%Written by .*%%\n", "", text), flags=re.M)
+
+
+def count_in_note(vault: Path, day: str) -> int:
+    """How many of the day's recordings its daily note says it holds."""
+    try:
+        frontmatter, _ = split_frontmatter((vault / "Daily notes" / f"{day}.md").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return 0
+    return int(m.group(1)) if (m := IN_NOTE_RE.search(frontmatter)) else 0
 
 
 def write_day(vault: Path, day: str, entries: list[dict]) -> None:
     """Make the day's file match its list. A version something else wrote goes to .trash."""
     path = vault / "Voice notes" / "Ring" / f"Ring {day}.md"
-    wanted = render(entries)
+    start = count_in_note(vault, day)
+    wanted = render(entries, start) if entries[start:] else ""
     current = path.read_bytes().decode("utf-8", "replace") if path.exists() else ""
     if current == wanted:
         return
-    # Its own earlier version has fewer recordings, or a time the webhook has corrected since.
-    own = {without_times(render(entries[:n])) for n in range(len(entries) + 1)}
-    if current.strip() and without_times(current) not in own:
+    # Its own earlier version has other recordings of the day, or a time the webhook has corrected since.
+    ends = range(len(entries) + 1)
+    own = {words_only(render(entries[:end], first)) for end in ends for first in range(end + 1)}
+    if current.strip() and words_only(current) not in own:
         log(f"restore {path.name}: something else changed it, that version is in .trash")
         move_to_trash(vault, path)
+    if not wanted:
+        if path.exists():
+            log(f"{day}: its recordings are in the daily note, {path.name} is in .trash")
+            move_to_trash(vault, path)
+        return
     path.parent.mkdir(exist_ok=True)
     atomic_write(path, wanted)
 
@@ -319,7 +341,9 @@ def process(vault: Path, state: Path, *, dry_run: bool = False, now: float | Non
             settled.append(key)
             log(f"{day} webhook {key[:8]}: {done}")
 
-    checked = sorted(changed.union(days.since(day_of(now - KEEP_DAYS * 86400))))
+    listed = {path.stem[5:] for path in (vault / "Voice notes" / "Ring").glob("Ring ????-??-??.md")}
+    recent = days.since(day_of(now - KEEP_DAYS * 86400))
+    checked = sorted(changed.union(recent, listed.intersection(days.since())))
     for day in checked:
         write_day(vault, day, days.load(day))
 
