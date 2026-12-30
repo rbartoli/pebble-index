@@ -1,37 +1,45 @@
 #!/usr/bin/env python3
-"""Append Pebble Index 01 ring captures to the matching Obsidian daily note.
+"""Show Pebble Index 01 ring recordings in the matching Obsidian daily note.
 
-The Pebble app writes one file per capture into `Voice notes/`, in one of two formats:
+The Pebble app writes one file per recording into `Voice notes/`, in one of two formats:
 
   - its Obsidian plugin: any filename, `created:` and `modified:` in UTC, the
     transcript's first line as a `# ` heading and `#index` at the very end
   - its older built-in integration: `YYYY-MM-DD HHmm.md` with `created:` in local
     time and `tags: [index]` frontmatter
 
-Neither appends to `Daily notes/YYYY-MM-DD.md`, so this script (run every minute
-by a systemd user timer, on a computer the vault is synced to) does it:
+This script (run every minute by a systemd user timer, on a computer the vault is
+synced to) gathers each day's recordings in `Voice notes/Ring/Ring YYYY-MM-DD.md`,
+which the daily note embeds. It never writes to the daily note: you edit that on other
+devices, and when two devices change one file, sync keeps one version and drops the other.
 
   1. pick up settled capture files tagged `index`
-  2. append the transcript as plain text to `Daily notes/<created date>.md`
-     (creating the note with the Templater stub frontmatter if it does not exist)
-  3. move the capture into the vault's `.trash/` (Obsidian local trash, recoverable)
+  2. add each transcript to the day's list, kept outside the vault (see ring_state.py)
+  3. take from the webhook (pebble_hook.py) any recording whose file is still missing
+     after 10 minutes, and send a Telegram alert
+  4. write the day's file from its list, also when something else changed or removed it
+  5. move the captures into the vault's `.trash/` (Obsidian local trash, recoverable)
 
-Stdlib only. Idempotent via a state file so a failed move never double-appends.
+Stdlib only. It can stop at any point: the next run carries on without duplicates.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
 import time
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-CAPTURE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) \d{4}( \(\d+\))?\.md$")
-CREATED_RE = re.compile(r"^created:\s*(\d{4}-\d{2}-\d{2})", re.M)
+from ring_state import Days, Deliveries, atomic_write, state_dir
+
+CAPTURE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2})(\d{2})( \(\d+\))?\.md$")
+CREATED_RE = re.compile(r"^created:\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})", re.M)
 TAGS_RE = re.compile(r"^tags:\s*\[\s*index\b", re.M)
 # The whole note as the plugin writes it (newNoteContent in coredevices/pebble-apps,
 # obsidian/src/plugin/index.js). Strict on purpose: whatever matches is moved to .trash.
@@ -41,10 +49,12 @@ PLUGIN_RE = re.compile(
     r"---\n\n# ([^\n]+)\n\n(?:(.+) )?#index\n*\Z",
     re.S,
 )
-DAILY_STUB = "---\nprocessed: false\nprocessed_date: \n---\n"
+RING_HEADER = "%%Written by pebble-index. Anything changed here is moved to .trash.%%\n"
 
-SETTLE_SECONDS = 90  # capture file must be this old (Resilio may still be writing)
-QUIET_SECONDS = 60  # daily note must be untouched this long (someone may be editing)
+SETTLE_SECONDS = 90  # capture file must be this old (sync may still be writing it)
+GRACE_SECONDS = 600  # how long a capture file may trail its webhook delivery
+CLOCK_SLACK = 300  # how far the phone's clock may be off
+KEEP_DAYS = 7  # how long a day's file is put back after something changes it
 
 
 def log(msg: str) -> None:
@@ -65,21 +75,20 @@ def split_frontmatter(text: str) -> tuple[str, str]:
     return fm, body
 
 
-def capture_date(name: str, frontmatter: str) -> str:
-    m = CREATED_RE.search(frontmatter)
-    if m:
-        return m.group(1)
-    return CAPTURE_RE.match(name).group(1)
+def capture_time(name: str, frontmatter: str) -> datetime:
+    if m := CREATED_RE.search(frontmatter):
+        return datetime.fromisoformat(m.group(1))
+    day, hours, minutes = CAPTURE_RE.match(name).group(1, 2, 3)
+    return datetime.fromisoformat(f"{day}T{hours}:{minutes}")
 
 
-def plugin_note(text: str) -> tuple[str, str] | None:
-    """Return (local date, transcript) of a note written by the plugin, else None."""
+def plugin_note(text: str) -> tuple[datetime, str] | None:
+    """Return (creation time, transcript) of a note written by the plugin, else None."""
     m = PLUGIN_RE.match(text)
     if not m:
         return None
     created, first, rest = m.groups()
-    day = datetime.fromisoformat(created).astimezone().date().isoformat()
-    return day, f"{first}\n\n{rest}" if rest else first
+    return datetime.fromisoformat(created), f"{first}\n\n{rest}" if rest else first
 
 
 def is_capture(path: Path) -> bool:
@@ -93,17 +102,15 @@ def is_capture(path: Path) -> bool:
     return bool(CAPTURE_RE.match(path.name) and TAGS_RE.search(fm))
 
 
-def atomic_write(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp-index")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def appended(existing: str | None, paragraph: str) -> str:
-    """Daily-note text after appending one paragraph with a blank line before it."""
-    base = DAILY_STUB if existing is None else existing
-    base = base.rstrip("\n") + "\n"
-    return f"{base}\n{paragraph}\n"
+def read_capture(path: Path) -> tuple[float, str]:
+    """Return (creation time, transcript) of a capture file."""
+    text = path.read_text(encoding="utf-8")
+    if note := plugin_note(text):
+        when, transcript = note
+    else:
+        fm, body = split_frontmatter(text)
+        when, transcript = capture_time(path.name, fm), body.strip()
+    return when.timestamp(), transcript
 
 
 def trash_target(trash: Path, name: str) -> Path:
@@ -116,90 +123,189 @@ def trash_target(trash: Path, name: str) -> Path:
     return target
 
 
-class State:
-    def __init__(self, path: Path):
-        self.path = path
-        self.done: set[str] = set()
-        if path.exists():
-            try:
-                self.done = set(json.loads(path.read_text()))
-            except (OSError, ValueError):
-                self.done = set()
-
-    def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(self.path, json.dumps(sorted(self.done), indent=0))
+def day_of(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp).date().isoformat()
 
 
-def process(vault: Path, state: State, *, dry_run: bool = False, now: float | None = None) -> int:
-    now = time.time() if now is None else now
-    voice = vault / "Voice notes"
-    daily_dir = vault / "Daily notes"
+def same_text(a: str, b: str) -> bool:
+    """Equal but for case, punctuation and spacing. No looser: a near match can be another recording."""
+    words_a, words_b = (re.findall(r"\w+", text.casefold()) for text in (a, b))
+    return words_a == words_b if words_a or words_b else a.strip() == b.strip()
+
+
+def is_pair(created: float, text: str, delivery: dict) -> bool:
+    """Whether a capture file and a webhook delivery are the same recording."""
+    earliest, latest = delivery["recorded"] - CLOCK_SLACK, delivery["received"] + GRACE_SECONDS
+    return earliest <= created <= latest and same_text(text, delivery["text"])
+
+
+def add_capture(days: Days, name: str, created: float, text: str) -> tuple[str, str]:
+    """Add a capture file's recording, unless it's there already. Return (day, what was done)."""
+    key = f"{name}@{created}@{hashlib.sha256(text.encode()).hexdigest()[:16]}"
+    # A recording taken from the webhook is listed under the day it was made, which can be earlier.
+    for day in days.since(day_of(created - KEEP_DAYS * 86400)):
+        entries = days.load(day)
+        for entry in entries:
+            if entry.get("capture") == key:
+                return day, "already added"
+            if not entry.get("capture") and is_pair(created, text, entry["delivery"]):
+                entry["capture"] = key
+                days.save(day, entries)
+                return day, "already added from the webhook"
+    day = day_of(created)
+    days.save(day, [*days.load(day), {"time": created, "text": text, "capture": key}])
+    return day, "added"
+
+
+def settle_delivery(days: Days, key: str, delivery: dict, now: float) -> tuple[str, str] | None:
+    """Pair a webhook delivery with its capture, or use its text once the capture is overdue.
+
+    Return (day, what was done), or None to keep waiting.
+    """
+    for day in days.since(day_of(delivery["recorded"] - CLOCK_SLACK)):
+        entries = days.load(day)
+        if any(entry.get("delivery", {}).get("key") == key for entry in entries):
+            return day, "already settled"
+        for entry in entries:
+            if "delivery" not in entry and is_pair(entry["time"], entry["text"], delivery):
+                entry["delivery"] = {"key": key}
+                days.save(day, entries)
+                return day, "matches its file"
+    if now - delivery["received"] < GRACE_SECONDS:
+        return None
+    day = day_of(delivery["recorded"])
+    entry = {
+        "time": delivery["recorded"],
+        "text": delivery["text"],
+        "delivery": {"key": key, **delivery},
+        "alert": True,
+    }
+    days.save(day, [*days.load(day), entry])
+    return day, "no file arrived, added its text"
+
+
+def render(entries: list[dict]) -> str:
+    parts = [f"\n**{datetime.fromtimestamp(e['time']):%H:%M}** {e['text']}\n" for e in entries]
+    return RING_HEADER + "".join(parts)
+
+
+def write_day(vault: Path, day: str, entries: list[dict]) -> None:
+    """Make the day's file match its list. A version something else wrote goes to .trash."""
+    path = vault / "Voice notes" / "Ring" / f"Ring {day}.md"
+    wanted = render(entries)
+    current = path.read_bytes().decode("utf-8", "replace") if path.exists() else ""
+    if current == wanted:
+        return
+    if current.strip() and current not in {render(entries[:n]) for n in range(len(entries))}:
+        log(f"restore {path.name}: something else changed it, that version is in .trash")
+        move_to_trash(vault, path)
+    path.parent.mkdir(exist_ok=True)
+    atomic_write(path, wanted)
+
+
+def move_to_trash(vault: Path, path: Path) -> None:
     trash = vault / ".trash"
-    handled = 0
-    touched: set[Path] = set()  # daily notes this run wrote; exempt from the quiet guard
+    trash.mkdir(exist_ok=True)
+    os.replace(path, trash_target(trash, path.name))
 
-    for path in sorted(voice.glob("*.md")):
+
+def send_telegram(text: str) -> bool:
+    """Send a message. True when there is nothing to retry: it was sent, or alerts aren't set up."""
+    token, chat = (os.environ.get(f"PEBBLE_ALERT_TELEGRAM_{name}") for name in ("TOKEN", "CHAT"))
+    if not token or not chat:
+        log("alert not sent: PEBBLE_ALERT_TELEGRAM_TOKEN and PEBBLE_ALERT_TELEGRAM_CHAT aren't both set")
+        return True
+    request = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=json.dumps({"chat_id": chat, "text": text}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15):
+            return True
+    except OSError as e:  # includes URLError and timeouts
+        log(f"alert failed ({type(e).__name__}), trying again next run")
+        return False
+
+
+def alert_text(entries: list[dict]) -> str:
+    lines = [f"{datetime.fromtimestamp(e['time']):%d/%m/%Y %H:%M}: {e['text'][:500]}" for e in entries[:5]]
+    if len(entries) > 5:
+        lines.append(f"And {len(entries) - 5} more.")
+    return "\n\n".join([
+        "No note arrived for these ring recordings, so I saved their text in the vault:",
+        *lines,
+        "Check sync on the phone. If one was a reminder or a question, the app handled it and nothing is wrong.",
+    ])
+
+
+def send_alerts(days: Days, checked: list[str]) -> bool:
+    """Alert once about every recording that needed the webhook. False to try again next run."""
+    lists = {day: days.load(day) for day in checked}
+    due = [entry for entries in lists.values() for entry in entries if entry.get("alert")]
+    if not due:
+        return True
+    if not send_telegram(alert_text(due)):
+        return False
+    for day, entries in lists.items():
+        if any(entry.get("alert") for entry in entries):
+            days.save(day, [{k: v for k, v in entry.items() if k != "alert"} for entry in entries])
+    return True
+
+
+def process(vault: Path, state: Path, *, dry_run: bool = False, now: float | None = None) -> int:
+    """Do one run. Return the number of capture files handled."""
+    now = time.time() if now is None else now
+    days, deliveries = Days(state), Deliveries(state)
+    captures: list[Path] = []
+    settled: list[str] = []
+    changed: set[str] = set()
+
+    for path in sorted((vault / "Voice notes").glob("*.md")):
         if not is_capture(path):
             continue
         age = now - path.stat().st_mtime
         if age < SETTLE_SECONDS:
-            log(f"wait  {path.name}: {age:.0f}s old, letting it settle")
+            log(f"wait {path.name}: {age:.0f}s old, letting it settle")
             continue
-
-        text = path.read_text(encoding="utf-8")
-        if note := plugin_note(text):
-            day, paragraph = note
+        created, text = read_capture(path)
+        captures.append(path)
+        if dry_run:
+            log(f"would add {path.name} to {day_of(created)}: {text[:60]!r}")
+        elif text:
+            day, done = add_capture(days, path.name, created, text)
+            changed.add(day)
+            log(f"{day} {path.name}: {done}")
         else:
-            fm, body = split_frontmatter(text)
-            day = capture_date(path.name, fm)
-            paragraph = body.strip()
-        key = f"{path.name}@{day}"
-        daily = daily_dir / f"{day}.md"
+            log(f"empty {path.name}: no transcript")
 
-        if key in state.done:
-            log(f"trash {path.name}: already appended earlier, moving only")
-        elif not paragraph:
-            log(f"empty {path.name}: no transcript, trashing")
-        else:
-            if daily not in touched and daily.exists() and now - daily.stat().st_mtime < QUIET_SECONDS:
-                log(f"wait  {path.name}: {daily.name} edited <{QUIET_SECONDS}s ago")
-                continue
-            existing = daily.read_text(encoding="utf-8") if daily.exists() else None
-            verb = "append" if existing is not None else "create"
-            log(f"{verb} {daily.name} <- {path.name}: {paragraph[:60]!r}")
-            if not dry_run:
-                daily_dir.mkdir(exist_ok=True)
-                atomic_write(daily, appended(existing, paragraph))
-                touched.add(daily)
-                state.done.add(key)
-                state.save()
+    if dry_run:
+        return len(captures)
 
-        if not dry_run:
-            trash.mkdir(exist_ok=True)
-            os.replace(path, trash_target(trash, path.name))
-            state.done.discard(key)
-            state.save()
-        handled += 1
+    for key, delivery in deliveries.waiting():
+        if result := settle_delivery(days, key, delivery, now):
+            day, done = result
+            changed.add(day)
+            settled.append(key)
+            log(f"{day} webhook {key[:8]}: {done}")
 
-    return handled
+    checked = sorted(changed.union(days.since(day_of(now - KEEP_DAYS * 86400))))
+    for day in checked:
+        write_day(vault, day, days.load(day))
+
+    # Only now that everything is in the vault can the originals go.
+    for path in captures:
+        move_to_trash(vault, path)
+    if send_alerts(days, checked):
+        for key in settled:
+            deliveries.finish(key)
+    return len(captures)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument(
-        "--vault",
-        default=os.environ.get("VAULT"),
-        help="vault root (default $VAULT)",
-    )
-    ap.add_argument(
-        "--state",
-        default=os.environ.get(
-            "XDG_STATE_HOME", os.path.expanduser("~/.local/state")
-        )
-        + "/pebble-index/processed.json",
-    )
-    ap.add_argument("--dry-run", action="store_true", help="log what would happen, change nothing")
+    ap.add_argument("--vault", default=os.environ.get("VAULT"), help="vault root (default $VAULT)")
+    ap.add_argument("--dry-run", action="store_true", help="log the captures it would add, change nothing")
     args = ap.parse_args(argv)
 
     if not args.vault:
@@ -209,9 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     if not (vault / "Voice notes").is_dir():
         log(f"error: {vault / 'Voice notes'} not found")
         return 2
-    n = process(vault, State(Path(args.state)), dry_run=args.dry_run)
-    if n:
-        log(f"done: {n} capture(s){' (dry run)' if args.dry_run else ''}")
+    process(vault, state_dir(), dry_run=args.dry_run)
     return 0
 
 

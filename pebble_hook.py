@@ -5,6 +5,9 @@ The Pebble app sends multipart/form-data with the gesture in X-Index-Trigger.
 This server authenticates the sender, selects double-click-hold (and test-event),
 and forwards a JSON message to the configured gateway over the tailnet.
 
+A single-click-hold is a recording for the daily note. It is stored for
+index_to_daily.py, which uses it if the note the app writes never arrives.
+
 Env (secrets in ~/.config/pebble-index/hook.env):
   PEBBLE_HOOK_TOKEN     bearer the Pebble app sends (required)
   PEBBLE_HOOK_BACKEND   openclaw (default) or hermes
@@ -39,7 +42,10 @@ from email.parser import BytesParser
 from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from ring_state import Deliveries, state_dir
+
 FORWARDED_TRIGGERS = {"double-click-hold", "test-event"}
+STORED_TRIGGER = "single-click-hold"
 MAX_BODY = 8 * 1024 * 1024  # audio would be bigger; we only ask for transcription
 AGENT_TIMEOUT = 20  # OpenClaw admission can wait up to 15 s
 SIGNATURE_WINDOW = 300  # seconds; the window the Pebble webhook spec recommends
@@ -166,6 +172,27 @@ class Handler(BaseHTTPRequestHandler):
         if data:
             self.wfile.write(data)
 
+    def _reply_retry(self, code: int, text: str) -> None:
+        """Refuse for now. The app retries with the same delivery ID, so forget having seen it."""
+        with _seen_lock:
+            _seen_deliveries.pop(self.headers.get("X-Index-Delivery", ""), None)
+        self._reply(code, text)
+
+    def _store(self, transcription: str, recorded_at: str) -> None:
+        try:
+            recorded = int(recorded_at) / 1000
+        except ValueError:
+            recorded = time.time()
+        delivery = self.headers.get("X-Index-Delivery") or f"{recorded_at} {transcription}"
+        try:
+            new = Deliveries(state_dir()).add(delivery, recorded, transcription)
+        except OSError as e:
+            log(f"503 could not store a recording: {e}")
+            self._reply_retry(503, "could not store\n")
+            return
+        log(f"trigger={STORED_TRIGGER} chars={len(transcription)} {'stored' if new else 'stored before'}")
+        self._reply(200, "ok\n")
+
     def do_GET(self):
         self._reply(200, "pebble-hook ok\n")
 
@@ -196,7 +223,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
         trigger = self.headers.get("X-Index-Trigger", "")
-        if trigger not in FORWARDED_TRIGGERS:
+        if trigger not in FORWARDED_TRIGGERS and trigger != STORED_TRIGGER:
             log(f"ignored trigger={trigger!r}")
             self._reply(204)
             return
@@ -208,6 +235,10 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(400, "no transcription field\n")
             return
 
+        if trigger == STORED_TRIGGER:
+            self._store(transcription, fields.get("recordedAt", ""))
+            return
+
         key = self.headers.get("X-Index-Delivery") or f"pebble-{fields.get('recordedAt', '')}"
         backend = self.env.get("PEBBLE_HOOK_BACKEND", "openclaw")
         code, text = forward(build_agent_payload(transcription, trigger, backend), key, self.env)
@@ -215,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
         if code == 200 or (backend == "hermes" and code == 202):
             self._reply(200, "ok\n")
         else:
-            self._reply(502, "agent unavailable\n")
+            self._reply_retry(502, "agent unavailable\n")
 
 
 def main() -> int:
