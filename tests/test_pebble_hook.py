@@ -1,8 +1,19 @@
 import hashlib
 import hmac
+import os
+import tempfile
+import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
 
-from pebble_hook import build_agent_payload, check_signature, parse_multipart
+import pebble_hook
+from pebble_hook import Handler, build_agent_payload, check_signature, parse_multipart
+from ring_state import Deliveries
 
 
 def multipart(fields: dict[str, str], boundary: str = "b0undary") -> tuple[str, bytes]:
@@ -56,13 +67,15 @@ SECRET = b"s3cret"
 NOW = 1_800_000_000
 
 
-def signed(body: bytes, ts: int, delivery: str = "d1", secret: bytes = SECRET) -> dict[str, str]:
-    prefix = f"v1\n{ts}\n{delivery}\ndouble-click-hold\n0\n".encode()
+def signed(
+    body: bytes, ts: int, delivery: str = "d1", secret: bytes = SECRET, trigger: str = "double-click-hold"
+) -> dict[str, str]:
+    prefix = f"v1\n{ts}\n{delivery}\n{trigger}\n0\n".encode()
     return {
         "X-Index-Webhook-Version": "1",
         "X-Index-Timestamp": str(ts),
         "X-Index-Delivery": delivery,
-        "X-Index-Trigger": "double-click-hold",
+        "X-Index-Trigger": trigger,
         "X-Index-Signature": hmac.new(secret, prefix + body, hashlib.sha256).hexdigest(),
     }
 
@@ -91,6 +104,57 @@ class Signature(unittest.TestCase):
     def test_old_deliveries_expire_from_the_cache(self):
         seen = {"d1": NOW - 301.0}
         self.assertIsNone(check_signature(signed(b"b", NOW), b"b", SECRET, seen, NOW))
+
+
+class Store(unittest.TestCase):
+    """A single-click-hold is kept for index_to_daily.py and never reaches the agent."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp.name}))
+        self.enterContext(mock.patch.dict(pebble_hook._seen_deliveries, clear=True))
+        self.forward = self.enterContext(mock.patch("pebble_hook.forward", return_value=(500, "down")))
+        self.deliveries = Deliveries(Path(tmp.name) / "pebble-index")
+
+        class Bridge(Handler):
+            env = {"PEBBLE_HOOK_TOKEN": "t", "PEBBLE_HOOK_SECRET": SECRET.decode()}
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Bridge)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{server.server_port}/index"
+
+    def post(self, delivery="d1", trigger="single-click-hold", token="t", **fields):
+        content_type, body = multipart(fields)
+        headers = signed(body, int(time.time()), delivery, trigger=trigger)
+        headers |= {"Authorization": f"Bearer {token}", "Content-Type": content_type}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(self.url, data=body, headers=headers)) as response:
+                return response.status
+        except urllib.error.HTTPError as e:
+            e.close()
+            return e.code
+
+    def test_recording_is_stored(self):
+        self.assertEqual(self.post(transcription="Buy milk.", recordedAt="1798626512510"), 200)
+        [(_, delivery)] = self.deliveries.waiting()
+        self.assertEqual((delivery["text"], delivery["recorded"]), ("Buy milk.", 1798626512.51))
+        self.forward.assert_not_called()
+
+    def test_wrong_token_or_no_text_stores_nothing(self):
+        self.assertEqual(self.post(token="x", transcription="Buy milk.", recordedAt="1"), 401)
+        self.assertEqual(self.post(recordedAt="1"), 400)
+        self.assertEqual(self.deliveries.waiting(), [])
+
+    def test_a_signed_retry_is_accepted_after_a_failure(self):
+        with mock.patch.object(Deliveries, "add", side_effect=OSError("disk full")):
+            self.assertEqual(self.post(transcription="Buy milk.", recordedAt="1"), 503)
+        self.assertEqual(self.post(transcription="Buy milk.", recordedAt="1"), 200)
+        self.assertEqual(len(self.deliveries.waiting()), 1)
+        for _ in range(2):  # the agent being down must not turn the retry into a replay
+            self.assertEqual(self.post("d2", "double-click-hold", transcription="Hi", recordedAt="1"), 502)
 
 
 if __name__ == "__main__":

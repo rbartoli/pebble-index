@@ -2,7 +2,7 @@
 
 Two small scripts for the [Pebble Index 01](https://repebble.com/index), a ring you hold and talk into:
 
-- **`index_to_daily.py`** appends each recording to your Obsidian daily note.
+- **`index_to_daily.py`** shows each recording in your Obsidian daily note.
 - **`pebble_hook.py`** lets you ask an [OpenClaw](https://github.com/openclaw/openclaw) or
   [Hermes Agent](https://github.com/NousResearch/hermes-agent) agent a question from the ring
   and receive the answer through the gateway's configured chat platform.
@@ -23,9 +23,9 @@ python3 -m unittest discover -s tests -v
   <img src="docs/pipeline-light.png" alt="What you say on the ring lands in your Obsidian daily note">
 </picture>
 
-The Pebble app writes one file per recording into `Voice notes/`. It can't append to that day's
-daily note, so this script does, on any computer that has your vault. It reads both of the app's
-formats:
+The Pebble app writes one file per recording into `Voice notes/`. This script, on any computer
+that has your vault, gathers each day's recordings in `Voice notes/Ring/Ring YYYY-MM-DD.md`,
+which your daily note embeds. It reads both of the app's formats:
 
 - **Obsidian plugin:** any filename, `created:` and `modified:` in UTC, the first line of the
   transcript as a heading and `#index` at the very end
@@ -35,17 +35,30 @@ formats:
 Each run:
 
 1. picks up capture files tagged `index` that are at least 90 s old, so sync has finished writing them
-2. appends the transcript as plain text to `Daily notes/<created date>.md`, creating the note if
-   it doesn't exist. The plugin's UTC time becomes a date in the computer's time zone
+2. adds each transcript, with its time, to that day's file. The plugin's UTC time becomes a time in
+   the computer's time zone. It's when the app wrote the note; with the [webhook](#dont-lose-a-recording-when-sync-fails)
+   on, you get the time you spoke instead
 3. moves the capture into the vault's `.trash/` (Obsidian's local trash, so it's recoverable)
 
-It skips a daily note edited in the last 60 s (you may be typing in it on another device),
-writes atomically, and keeps a state file (`~/.local/state/pebble-index/processed.json`) so a
-failed move never appends the same recording twice.
+**It never writes to the daily note.** You type in that on your phone, and when two devices change
+the same file before they sync, one version replaces the other. An earlier version of this script
+appended to the note, and one day its copy replaced text typed on a phone.
 
-**It assumes my vault layout:** captures in `Voice notes/`, one `Daily notes/YYYY-MM-DD.md` per
-day, and my frontmatter (`DAILY_STUB`) on any daily note it creates. If yours differs, change
-those in the script first.
+The list behind each day's file is kept outside the vault, in `~/.local/state/pebble-index/days/`.
+If anything empties, edits or deletes the file in the first week, the next run writes it again and
+moves an edited version to `.trash/`. So don't correct a recording there; write in the daily note.
+
+### Show the recordings in the daily note
+
+Add this line to your daily note template (`{{title}}` is the note's name, such as `2026-12-30`):
+
+```
+![[Voice notes/Ring/Ring {{title}}]]
+```
+
+On a day without recordings, Obsidian says that the file isn't created yet.
+
+**It assumes my vault layout:** captures in `Voice notes/` and daily notes named `YYYY-MM-DD`.
 
 ```sh
 VAULT=~/Obsidian python3 index_to_daily.py --dry-run   # show what it would do, change nothing
@@ -63,6 +76,35 @@ under **Incoming notes**:
   without it alone
 
 **Filename format** can be anything.
+
+### Don't lose a recording when sync fails
+
+The app can also send each recording to a webhook, and it retries when that fails. With
+[`pebble_hook.py`](#pebble_hookpy) running on the same computer, `index_to_daily.py` compares the
+two. If a recording came through the webhook and its note is still missing 10 minutes later, the
+script adds the text itself and sends you a Telegram message. A note that turns up afterwards isn't
+added twice.
+
+The webhook also knows when you spoke. A recording that reaches the phone hours late is listed under
+that time and day, not under its arrival. If its note was already listed before the webhook came, the
+time is corrected but the day stays.
+
+1. In the Pebble app, Index 01 Settings → Webhook → **Hold & talk**: the same URL, header and
+   **Transcription** setting as [below](#install). The gesture keeps saving notes as before.
+2. Create a Telegram bot with [@BotFather](https://t.me/BotFather), send it any message, and put its
+   token and your chat ID in `~/.config/pebble-index/alert.env` (mode 600):
+
+   ```sh
+   PEBBLE_ALERT_TELEGRAM_TOKEN=<bot token>
+   PEBBLE_ALERT_TELEGRAM_CHAT=<chat ID>
+   ```
+
+Two limits:
+
+- A recording that never leaves the ring, or that the app fails to transcribe, reaches neither
+  route. Only the recordings list in the app shows it.
+- A reminder, a question the app answers itself, or a note its agent reworded has no note with the
+  same words, so what you said is added and you get an alert. The app's answer stays in the app.
 
 ### Run it every minute
 
@@ -93,7 +135,9 @@ data with the gesture in an `X-Index-Trigger` header
 JSON, so this small server sits in between:
 
 1. checks the app's `Authorization: Bearer <PEBBLE_HOOK_TOKEN>` header
-2. forwards only `double-click-hold` recordings (and the app's "Send test event"); other gestures get 204
+2. forwards `double-click-hold` recordings (and the app's "Send test event"), stores
+   `single-click-hold` ones for [`index_to_daily.py`](#dont-lose-a-recording-when-sync-fails), and
+   answers 204 to the rest
 3. posts the transcript to an OpenClaw hook mapping (`POST /hooks/ring`), which runs it in your
    Telegram chat with the agent and replies there. The session is persistent, so follow-ups
    keep their context.
