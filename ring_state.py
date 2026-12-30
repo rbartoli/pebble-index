@@ -44,7 +44,7 @@ class Days:
         self.dir.mkdir(parents=True, exist_ok=True)
         atomic_write(self.dir / f"{day}.json", json.dumps(entries, ensure_ascii=False, indent=1))
 
-    def since(self, day: str) -> list[str]:
+    def since(self, day: str = "") -> list[str]:
         return sorted(p.stem for p in self.dir.glob("????-??-??.json") if p.stem >= day)
 
 

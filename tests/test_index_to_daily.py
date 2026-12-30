@@ -114,11 +114,11 @@ class VaultCase(unittest.TestCase):
     def ring_path(self, day):
         return self.vault / "Voice notes" / "Ring" / f"Ring {day}.md"
 
-    def ring(self, day="2026-12-30"):
+    def ring(self, day="2026-12-30", start=1):
         """The day's file without its header."""
-        text = self.ring_path(day).read_text()
-        self.assertTrue(text.startswith(m.RING_HEADER))
-        return text.removeprefix(m.RING_HEADER)
+        header, _, text = self.ring_path(day).read_text().partition("\n")
+        self.assertEqual(header + "\n", m.RING_HEADER.format(start))
+        return text
 
     def trash(self):
         folder = self.vault / ".trash"
@@ -228,8 +228,84 @@ class Restore(VaultCase):
 
     def test_old_days_are_left_alone(self):
         self.path.unlink()
-        self.run_at("2027-01-08T10:45")
+        self.run_at("2027-03-08T10:45")
         self.assertFalse(self.path.exists())
+
+
+class InTheNote(VaultCase):
+    """Something copied recordings into the daily note and counted them there."""
+
+    def say(self, text, clock):
+        self.capture(f"{text}.md", plugin(f"# {text}\n\n#index\n", f"2026-12-30T{clock}:00.000Z"))
+        self.run_at()
+
+    def note(self, count=None, day="2026-12-30"):
+        line = "" if count is None else f"ring_recordings: {count}\n"
+        (self.vault / "Daily notes" / f"{day}.md").write_text(f"---\nprocessed: true\n{line}---\ntyped\n")
+        self.run_at()
+
+    def setUp(self):
+        super().setUp()
+        self.say("One", "10:00")
+        self.say("Two", "10:05")
+
+    def test_file_goes_when_the_note_has_them_all(self):
+        self.note(2)
+        self.assertFalse(self.ring_path("2026-12-30").exists())
+        self.assertIn("Ring 2026-12-30.md", self.trash())
+        before = self.trash()
+        self.run_at()
+        self.assertFalse(self.ring_path("2026-12-30").exists())
+        self.assertEqual(self.trash(), before)
+
+    def test_a_late_recording_is_listed_alone_with_its_number(self):
+        self.note(2)
+        self.say("Late", "09:00")
+        self.assertEqual(self.ring(start=3), "\n**09:00** Late\n")
+        self.note(3)
+        self.assertFalse(self.ring_path("2026-12-30").exists())
+
+    def test_more_late_recordings_join_the_same_file(self):
+        self.note(2)
+        before = self.trash()
+        self.say("Late", "09:00")
+        self.say("Later", "08:00")
+        self.assertEqual(self.ring(start=3), "\n**09:00** Late\n\n**08:00** Later\n")
+        self.assertEqual(self.trash(), sorted([*before, "Late.md", "Later.md"]))
+
+    def test_some_in_the_note_leave_the_rest(self):
+        self.note(1)
+        self.assertEqual(self.ring(start=2), "\n**10:05** Two\n")
+        self.assertEqual(self.trash(), ["One.md", "Two.md"])
+
+    def test_they_come_back_if_the_note_loses_them(self):
+        self.note(2)
+        self.note()
+        self.assertEqual(self.ring(), "\n**10:00** One\n\n**10:05** Two\n")
+
+    def test_they_come_back_weeks_later_too(self):
+        self.note(2)
+        (self.vault / "Daily notes" / "2026-12-30.md").write_text("an older version\n")
+        self.run_at("2027-01-20T10:00")
+        self.assertEqual(self.ring(), "\n**10:00** One\n\n**10:05** Two\n")
+
+    def test_a_day_is_finished_months_later(self):
+        (self.vault / "Daily notes" / "2026-12-30.md").write_text("---\nring_recordings: 2\n---\n")
+        self.run_at("2027-04-20T10:00")
+        self.assertFalse(self.ring_path("2026-12-30").exists())
+
+    def test_the_words_in_the_body_are_not_the_count(self):
+        (self.vault / "Daily notes" / "2026-12-30.md").write_text("---\na: 1\n---\nring_recordings: 2\n")
+        self.run_at()
+        self.assertEqual(self.ring(), "\n**10:00** One\n\n**10:05** Two\n")
+
+    def test_the_first_header_format_is_recognised(self):
+        path = self.ring_path("2026-12-30")
+        old = "%%Written by pebble-index. Anything changed here is moved to .trash.%%\n"
+        path.write_text(old + self.ring())
+        self.run_at()
+        self.assertEqual(self.ring(), "\n**10:00** One\n\n**10:05** Two\n")
+        self.assertEqual(self.trash(), ["One.md", "Two.md"])
 
 
 class WebhookCase(VaultCase):
